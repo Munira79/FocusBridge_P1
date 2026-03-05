@@ -1,257 +1,556 @@
 <?php
-require_once __DIR__ . '/common.php';
-require_role('student');
-$pdo = get_db_connection();
-handle_post_csrf();
+session_start();
+include 'db_config.php';
 
-$tab = $_GET['tab'] ?? 'overview';
-
-// Work tracker actions (personal)
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $uid = current_user()['id'];
-    if (isset($_POST['add_task'])) {
-        $stmt = $pdo->prepare('INSERT INTO tasks (user_id, content) VALUES (?,?)');
-        $stmt->execute([$uid, trim($_POST['content'] ?? '')]);
-        header('Location: student_dashboard.php?tab=work'); exit;
-    }
-    if (isset($_POST['toggle_task'])) {
-        $stmt = $pdo->prepare('UPDATE tasks SET is_done = 1 - is_done WHERE id = ? AND user_id = ?');
-        $stmt->execute([(int)$_POST['id'],$uid]);
-        header('Location: student_dashboard.php?tab=work'); exit;
-    }
-    if (isset($_POST['delete_task'])) {
-        $stmt = $pdo->prepare('DELETE FROM tasks WHERE id = ? AND user_id = ?');
-        $stmt->execute([(int)$_POST['id'],$uid]);
-        header('Location: student_dashboard.php?tab=work'); exit;
-    }
+// Check if user is logged in and has student role
+if (!isset($_SESSION['user_id']) || $_SESSION['user_role'] !== 'student') {
+    header("Location: login.php");
+    exit();
 }
 
-// Fetch widgets
-$exams = $pdo->query('SELECT * FROM exams ORDER BY exam_time ASC')->fetchAll();
-$notices = $pdo->query('SELECT no.*, u.name as author FROM notices no JOIN users u ON u.id = no.created_by ORDER BY no.created_at DESC')->fetchAll();
-$quotes = $pdo->query('SELECT q.*, u.name as author FROM quotes q JOIN users u ON u.id = q.created_by ORDER BY q.created_at DESC')->fetchAll();
+$user_name = isset($_SESSION['user_name']) ? $_SESSION['user_name'] : $_SESSION['user_email'];
+    $user_id = $_SESSION['user_id'];
 
-// Notes with search
-$q = trim($_GET['q'] ?? '');
-if ($q !== '') {
-    $stmt = $pdo->prepare("SELECT n.*, u.name as author FROM notes n JOIN users u ON u.id = n.created_by WHERE MATCH(title, content) AGAINST(? IN NATURAL LANGUAGE MODE) ORDER BY n.created_at DESC");
-    try {
-        $stmt->execute([$q]);
-        $notes = $stmt->fetchAll();
-    } catch (Throwable $e) {
-        $stmt = $pdo->prepare("SELECT n.*, u.name as author FROM notes n JOIN users u ON u.id = n.created_by WHERE n.title LIKE ? OR n.content LIKE ? ORDER BY n.created_at DESC");
-        $like = "%$q%";
-        $stmt->execute([$like,$like]);
-        $notes = $stmt->fetchAll();
-    }
-} else {
-    $notes = $pdo->query('SELECT n.*, u.name as author FROM notes n JOIN users u ON u.id = n.created_by ORDER BY n.created_at DESC')->fetchAll();
+// Latest CR request status (optional feature panel)
+$cr_latest = null;
+$cr_stmt = $conn->prepare("SELECT status FROM cr_requests WHERE student_id = ? ORDER BY requested_at DESC LIMIT 1");
+$cr_stmt->bind_param("i", $user_id);
+$cr_stmt->execute();
+$cr_latest = $cr_stmt->get_result()->fetch_assoc();
+
+// Get user's study statistics
+$total_sessions = $conn->query("SELECT COUNT(*) as count FROM sessions WHERE user_id = $user_id")->fetch_assoc()['count'];
+$total_study_time = $conn->query("SELECT SUM(duration) as total FROM sessions WHERE user_id = $user_id")->fetch_assoc()['total'] ?? 0;
+$upcoming_exams = $conn->query("SELECT COUNT(*) as count FROM exams WHERE exam_date >= CURDATE() AND status = 'upcoming'")->fetch_assoc()['count'];
+
+// Unread chat messages count for this student (same department/batch/section, not sent by self)
+$unread_messages_count = 0;
+$unread_sql = "SELECT COUNT(*) AS cnt
+               FROM messages m
+               JOIN users u ON u.id = ?
+               LEFT JOIN message_reads mr ON mr.message_id = m.id AND mr.user_id = ?
+               WHERE m.department = u.department
+                 AND m.batch = u.batch
+                 AND m.section = u.section
+                 AND m.sender_id <> ?
+                 AND mr.message_id IS NULL";
+$unread_stmt = $conn->prepare($unread_sql);
+$unread_stmt->bind_param("iii", $user_id, $user_id, $user_id);
+$unread_stmt->execute();
+$unread_result = $unread_stmt->get_result()->fetch_assoc();
+if ($unread_result && isset($unread_result['cnt'])) {
+    $unread_messages_count = (int)$unread_result['cnt'];
 }
-
-// Personal tasks
-$tasksStmt = $pdo->prepare('SELECT * FROM tasks WHERE user_id = ? ORDER BY created_at DESC');
-$tasksStmt->execute([current_user()['id']]);
-$tasks = $tasksStmt->fetchAll();
-
-render_header('Student Dashboard — Focus Bridge');
 ?>
-<div class="page container">
-  <div class="hero card">
-    <div style="text-align:center;max-width:800px">
-      <div class="pill">Welcome, <?php echo sanitize(current_user()['name']); ?></div>
-      <h1>Student Dashboard</h1>
-      <p>View schedules, notes, notices, quotes, and track your tasks. Use the stopwatch to focus.</p>
-      <div class="row" style="justify-content:center">
-        <a class="btn-primary" href="student_dashboard.php?tab=exams">Exams</a>
-        <a class="btn-primary" href="student_dashboard.php?tab=notes">Notes</a>
-        <a class="btn-primary" href="student_dashboard.php?tab=notices">Notices</a>
-        <a class="btn-primary" href="student_dashboard.php?tab=quotes">Quotes</a>
-        <a class="btn-primary" href="student_dashboard.php?tab=work">Work Tracker</a>
-        <a class="btn-primary" href="student_dashboard.php?tab=timer">Stopwatch</a>
-      </div>
-    </div>
-  </div>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Student Dashboard - Focus Bridge</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet" />
+    <link href="https://cdn.jsdelivr.net/npm/remixicon/fonts/remixicon.css" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Pacifico&display=swap" rel="stylesheet" />
+    
+    <style>
+        :root {
+            --bg-color: #f8fafc;
+            --text-color: #1f2937;
+            --card-bg: white;
+            --navbar-bg: white;
+            --footer-bg: #e5e7eb;
+            --footer-text: #4b5563;
+        }
 
-  <?php if ($tab === 'exams'): ?>
-    <div class="card">
-      <h3 class="section-title">Upcoming Exams</h3>
-      <table class="table">
-        <thead><tr><th>Subject</th><th>Topic</th><th>Time</th></tr></thead>
-        <tbody>
-          <?php foreach ($exams as $e): ?>
-          <tr>
-            <td><?php echo sanitize($e['subject']); ?></td>
-            <td><?php echo sanitize($e['topic']); ?></td>
-            <td><?php echo sanitize(date('d M Y, h:i A', strtotime($e['exam_time']))); ?></td>
-          </tr>
-          <?php endforeach; ?>
-        </tbody>
-      </table>
-    </div>
-  <?php elseif ($tab === 'notes'): ?>
-    <div class="card">
-      <h3 class="section-title">Notes</h3>
-      <form method="get" class="row">
-        <div class="col"><input class="input" name="q" value="<?php echo sanitize($q); ?>" placeholder="Search notes..."></div>
-        <div class="col" style="flex:0 0 auto"><button class="btn-accent">Search</button></div>
-      </form>
-      <div class="list" style="margin-top:12px">
-        <?php foreach ($notes as $n): ?>
-        <div class="list-item">
-          <div>
-            <div style="font-weight:700"><?php echo sanitize($n['title']); ?></div>
-            <div style="color:var(--muted);max-width:800px;overflow:auto;max-height:150px"><?php echo nl2br(sanitize($n['content'])); ?></div>
-            <div class="pill">By <?php echo sanitize($n['author']); ?> · <?php echo sanitize(date('d M Y h:i A', strtotime($n['created_at']))); ?></div>
-          </div>
-          <div>
-            <?php if (!empty($n['file_path'])): ?>
-              <a class="btn-primary" href="download.php?id=<?php echo (int)$n['id']; ?>">Download attachment</a>
-              <span class="pill" style="margin-left:8px"><?php echo sanitize($n['file_name'] . ' · ' . (int)($n['file_size']/1024) . ' KB'); ?></span>
-            <?php else: ?>
-              <form method="post" action="#" onsubmit="return downloadNote(this)" style="display:inline">
-                <input type="hidden" name="title" value="<?php echo sanitize($n['title']); ?>">
-                <input type="hidden" name="content" value="<?php echo sanitize($n['content']); ?>">
-                <button class="btn-primary" type="submit">Download as .txt</button>
-              </form>
-            <?php endif; ?>
-          </div>
+        [data-theme="dark"] {
+            --bg-color: #1f2937;
+            --text-color: #f9fafb;
+            --card-bg: #374151;
+            --navbar-bg: #374151;
+            --footer-bg: #111827;
+            --footer-text: #9ca3af;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            transition: background-color 0.3s ease, color 0.3s ease;
+        }
+        
+        .logo {
+            font-family: 'Pacifico', cursive;
+        }
+        
+        .navbar {
+            background-color: var(--navbar-bg) !important;
+            transition: background-color 0.3s ease;
+        }
+        
+        .hero-section {
+            background: linear-gradient(135deg, #10b981, #34d399);
+            color: white;
+            padding: 60px 0;
+            margin-bottom: 40px;
+        }
+        
+        .feature-card {
+    background: var(--card-bg);
+    border-radius: 16px;
+    box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+    padding: 30px;
+    text-align: center;
+    transition: transform 0.3s ease, box-shadow 0.3s ease, background-color 0.3s ease;
+    height: 100%;
+    text-decoration: none;
+    color: inherit;
+    display: block;
+    overflow: hidden;
+    white-space: nowrap; /* prevent icon or text breaking */
+}
+
+.feature-card:hover {
+    transform: translateY(-8px);
+    box-shadow: 0 12px 25px rgba(0,0,0,0.15);
+    color: inherit;
+    text-decoration: none;
+}
+
+/* ICON STYLING */
+.feature-card .icon {
+    font-size: 3rem;
+    margin-bottom: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 80px;
+    height: 80px;
+    border-radius: 20px;
+    background: #f8f9fa; /* light neutral background */
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.05);
+    transition: all 0.3s ease;
+    white-space: nowrap; /* ensures icon doesn’t wrap or distort */
+    overflow: hidden; /* prevents resizing glitches */
+}
+
+.feature-card:hover .icon {
+    transform: scale(1.1);
+}
+        .stats-card {
+            background: var(--card-bg);
+            border-radius: 16px;
+            padding: 25px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+            transition: background-color 0.3s ease;
+        }
+
+        .welcome-card {
+            background: linear-gradient(135deg, #3b82f6, #1d4ed8);
+            color: white;
+            border-radius: 16px;
+            padding: 30px;
+            margin-bottom: 30px;
+        }
+
+        .timer-card {
+            background: linear-gradient(135deg, #f59e0b, #d97706);
+            color: white;
+            border-radius: 16px;
+            padding: 30px;
+            text-align: center;
+        }
+
+        .theme-toggle {
+            background: none;
+            border: none;
+            font-size: 1.5rem;
+            cursor: pointer;
+            padding: 5px 10px;
+            border-radius: 5px;
+            transition: background-color 0.3s ease;
+        }
+
+        .theme-toggle:hover {
+            background-color: rgba(0,0,0,0.1);
+        }
+
+        [data-theme="dark"] .theme-toggle:hover {
+            background-color: rgba(255,255,255,0.1);
+        }
+
+        /* Responsive design */
+        @media (max-width: 768px) {
+            .hero-section {
+                padding: 40px 0;
+            }
+            
+            .feature-card {
+                margin-bottom: 20px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <!-- Navigation -->
+    <nav class="navbar navbar-expand-lg navbar-light shadow-sm">
+        <div class="container">
+            <a class="navbar-brand logo text-primary fs-3" href="student_dashboard.php">Focus Bridge</a>
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+                <span class="navbar-toggler-icon"></span>
+            </button>
+            <div class="collapse navbar-collapse" id="navbarNav">
+                <ul class="navbar-nav ms-auto">
+                    <li class="nav-item">
+                        <a class="nav-link" href="tracker.php">Work Tracker</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="exams.php">Exam Schedule</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="view_notes.php">Notes</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="quotes.php">Motivational Quotes</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link" href="notices.php">Notice</a>
+                    </li>
+                    <li class="nav-item">
+                        <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()">🌙</button>
+                    </li>
+                    <li class="nav-item">
+                        <a class="btn btn-danger ms-3" href="logout.php">Logout</a>
+                    </li>
+                </ul>
+            </div>
         </div>
-        <?php endforeach; ?>
-      </div>
+    </nav>
+
+    <!-- Hero Section -->
+    <section class="hero-section">
+        <div class="container text-center">
+            <h1 class="display-4 fw-bold mb-3">Welcome, <?php echo htmlspecialchars($user_name); ?>!</h1>
+            <p class="lead">Student Dashboard - Your tools for a successful semester.</p>
+        </div>
+    </section>
+
+    <!-- Main Content -->
+    <div class="container">
+        <!-- Welcome Card -->
+        <div class="welcome-card">
+            <div class="row align-items-center">
+                <div class="col-md-8">
+                    <h3 class="mb-2">Ready to Study?</h3>
+                    <p class="mb-0">Access your study materials, track your progress, and stay motivated with our comprehensive learning tools.</p>
+                </div>
+                <div class="col-md-4 text-end">
+                    <i class="ri-graduation-cap-line display-1"></i>
+                </div>
+            </div>
+        </div>
+
+        <!-- Quick Stats -->
+        <div class="row mb-5">
+            <div class="col-md-3 mb-3">
+                <div class="stats-card text-center">
+                    <i class="ri-timer-line text-primary display-6 mb-2"></i>
+                    <h5>Study Sessions</h5>
+                    <h3 class="text-primary"><?php echo $total_sessions; ?></h3>
+                </div>
+            </div>
+            <div class="col-md-3 mb-3">
+                <div class="stats-card text-center">
+                    <i class="ri-time-line text-success display-6 mb-2"></i>
+                    <h5>Study Time</h5>
+                    <h3 class="text-success"><?php echo floor($total_study_time / 60); ?>h</h3>
+                </div>
+            </div>
+            <div class="col-md-3 mb-3">
+                <div class="stats-card text-center">
+                    <i class="ri-calendar-check-line text-warning display-6 mb-2"></i>
+                    <h5>Upcoming Exams</h5>
+                    <h3 class="text-warning"><?php echo $upcoming_exams; ?></h3>
+                </div>
+            </div>
+            <div class="col-md-3 mb-3">
+                <div class="stats-card text-center">
+                    <i class="ri-trophy-line text-info display-6 mb-2"></i>
+                    <h5>Achievement</h5>
+                    <h3 class="text-info"><?php echo $total_sessions > 10 ? 'Great!' : 'Keep Going!'; ?></h3>
+                </div>
+            </div>
+        </div>
+
+        <!-- Study Timer -->
+        <div class="row mb-5">
+            <div class="col-md-6">
+                <div class="timer-card">
+                    <h4 class="mb-3"><i class="ri-timer-flash-line me-2"></i>Study Timer</h4>
+                    <div class="mb-3">
+                        <div class="display-4 fw-bold" id="timerDisplay">25:00</div>
+                    </div>
+                    <div class="mb-3">
+                        <button class="btn btn-light me-2" onclick="startTimer()">Start</button>
+                        <button class="btn btn-light me-2" onclick="pauseTimer()">Pause</button>
+                        <button class="btn btn-light" onclick="resetTimer()">Reset</button>
+                    </div>
+                    <p class="mb-0">Pomodoro Technique: 25 minutes focused study</p>
+                </div>
+            </div>
+            <div class="col-md-6">
+                <div class="stats-card">
+                    <h5 class="mb-3"><i class="ri-lightbulb-flash-line me-2"></i>Today's Motivation</h5>
+                    <?php
+                    $quote = $conn->query("SELECT * FROM quotes ORDER BY RAND() LIMIT 1")->fetch_assoc();
+                    if ($quote) {
+                        echo '<blockquote class="blockquote">';
+                        echo '<p class="mb-2">"' . htmlspecialchars($quote['quote_text']) . '"</p>';
+                        if ($quote['author']) {
+                            echo '<footer class="blockquote-footer">' . htmlspecialchars($quote['author']) . '</footer>';
+                        }
+                        echo '</blockquote>';
+                    }
+                    ?>
+                </div>
+            </div>
+        </div>
+
+        <!-- Feature Cards -->
+        <div class="row g-4">
+            <div class="col-md-6 col-lg-4">
+                <a href="cr_request.php" class="feature-card">
+                    <i class="ri-user-star-line icon text-primary"></i>
+                    <h5 class="fw-bold mb-3">Request to Become CR</h5>
+                    <p class="text-muted">
+                        <?php
+                        if (!$cr_latest) {
+                            echo "Submit your request to become Class Representative.";
+                        } elseif ($cr_latest['status'] === 'pending') {
+                            echo "Status: Pending admin review.";
+                        } elseif ($cr_latest['status'] === 'rejected') {
+                            echo "Status: Rejected. You can request again.";
+                        } else {
+                            echo "Status: " . htmlspecialchars(ucfirst($cr_latest['status']));
+                        }
+                        ?>
+                    </p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="tracker.php" class="feature-card">
+                    <i class="ri-timer-flash-line icon text-success"></i>
+                    <h5 class="fw-bold mb-3">Work Tracker</h5>
+                    <p class="text-muted">Log your study sessions and track your productivity progress.</p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="exams.php" class="feature-card">
+                    <i class="ri-calendar-check-line icon text-primary"></i>
+                    <h5 class="fw-bold mb-3">Exam Schedule</h5>
+                    <p class="text-muted">View upcoming exams, assignments, and important deadlines.</p>
+                </a>
+                </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="view_notes.php" class="feature-card">
+                    <i class="ri-folder-upload-line icon text-warning"></i>
+                    <h5 class="fw-bold mb-3">Notes</h5>
+                    <p class="text-muted">Access and download study materials uploaded by your class representative.</p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="quotes.php" class="feature-card">
+                    <i class="ri-lightbulb-flash-line icon text-info"></i>
+                    <h5 class="fw-bold mb-3">Motivational Quotes</h5>
+                    <p class="text-muted">Get inspired with motivational quotes and stay focused on your goals.</p>
+                </a>
+                </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="notices.php" class="feature-card">
+                    <i class="ri-notification-3-line icon text-danger"></i>
+                    <h5 class="fw-bold mb-3">Notices</h5>
+                    <p class="text-muted">Stay updated with important announcements and class information.</p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="profile.php" class="feature-card">
+                    <i class="ri-user-settings-line icon text-secondary"></i>
+                    <h5 class="fw-bold mb-3">Profile</h5>
+                    <p class="text-muted">View and manage your profile information and preferences.</p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="view_lectures.php" class="feature-card">
+                    <i class="ri-book-open-line icon text-danger"></i>
+                    <h5 class="fw-bold mb-3">Lecture</h5>
+                    <p class="text-muted">View class Lecture.</p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="view_assignments.php" class="feature-card">
+                    <i class="ri-file-list-3-line icon text-danger"></i>
+                    <h5 class="fw-bold mb-3">Assignment</h5>
+                    <p class="text-muted">upcoming assignment.</p>
+                </a>
+            </div>
+
+             <div class="col-md-6 col-lg-4">
+                <a href="view_result.php" class="feature-card">
+                    <i class="ri-file-chart-line icon text-danger"></i>
+                    <h5 class="fw-bold mb-3">Result</h5>
+                    <p class="text-muted">check your Result.</p>
+                </a>
+            </div>
+             <div class="col-md-6 col-lg-4">
+                <a href="routine.php" class="feature-card">
+                    <i class="ri-calendar-line icon text-danger"></i>
+                    <h5 class="fw-bold mb-3">Routine </h5>
+                    <p class="text-muted">Generate your Routine</p>
+                </a>
+            </div>
+            <div class="col-md-6 col-lg-4">
+                <a href="chat.php" class="feature-card">
+                    <i class="ri-message-line icon text-danger"></i>
+                    <h5 class="fw-bold mb-3">
+                        Chat
+                        <?php if ($unread_messages_count > 0): ?>
+                            <span class="badge bg-danger ms-2"><?php echo $unread_messages_count; ?></span>
+                        <?php endif; ?>
+                    </h5>
+                    <p class="text-muted">Communicate with your friends</p>
+                </a>
+            </div>
+        </div>
     </div>
+
+    <!-- Footer -->
+    <footer class="bg-dark text-white pt-5 pb-4 mt-5">
+        <div class="container text-md-left">
+            <div class="row text-md-left">
+                <div class="col-md-4 col-lg-4 col-xl-4 mx-auto mt-3">
+                    <h5 class="text-uppercase mb-4 fw-bold">
+                        <i class="ri-graduation-cap-line me-2"></i>Focus Bridge
+                    </h5>
+                    <p>Your comprehensive study companion for tracking progress, managing exams, and staying motivated.</p>
+                </div>
+                <div class="col-md-2 col-lg-2 col-xl-2 mx-auto mt-3">
+                    <h6 class="text-uppercase mb-4 fw-bold">Student Features</h6>
+                    <p><a href="tracker.php" class="text-white text-decoration-none">Work Tracker</a></p>
+                    <p><a href="exams.php" class="text-white text-decoration-none">Exam Schedule</a></p>
+                    <p><a href="view_notes.php" class="text-white text-decoration-none">Notes</a></p>
+                    <p><a href="quotes.php" class="text-white text-decoration-none">Motivational Quotes</a></p>
+                </div>
+                <div class="col-md-3 col-lg-2 col-xl-2 mx-auto mt-3">
+                    <h6 class="text-uppercase mb-4 fw-bold">Help & Support</h6>
+                    <p><a href="#" class="text-white text-decoration-none">Help Center</a></p>
+                    <p><a href="#" class="text-white text-decoration-none">Privacy Policy</a></p>
+                    <p><a href="#" class="text-white text-decoration-none">Terms of Service</a></p>
+                </div>
+                <div class="col-md-3 col-lg-3 col-xl-3 mx-auto mt-3">
+                    <h6 class="text-uppercase mb-4 fw-bold">Contact</h6>
+                    <p><i class="ri-home-line me-3"></i> Focus Bridge HQ</p>
+                    <p><i class="ri-mail-line me-3"></i> info@focusbridge.com</p>
+                    <p><i class="ri-phone-line me-3"></i> +01 234 567 89</p>
+                </div>
+            </div>
+            <hr class="mb-4">
+            <div class="row align-items-center">
+                <div class="col-md-7 col-lg-8 text-center text-md-start">
+                    <p class="mb-0">&copy; 2026 All Rights Reserved by <a href="#" class="text-decoration-none text-white fw-bold">Focus Bridge</a></p>
+                </div>
+                <div class="col-md-5 col-lg-4 text-center text-md-end mt-3 mt-md-0">
+                    <ul class="list-unstyled list-inline">
+                        <li class="list-inline-item">
+                            <a href="#" class="btn-floating btn-sm text-white fs-5"><i class="ri-facebook-box-fill"></i></a>
+                        </li>
+                        <li class="list-inline-item">
+                            <a href="#" class="btn-floating btn-sm text-white fs-5"><i class="ri-twitter-fill"></i></a>
+                        </li>
+                        <li class="list-inline-item">
+                            <a href="#" class="btn-floating btn-sm text-white fs-5"><i class="ri-linkedin-box-fill"></i></a>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Bootstrap Script -->
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+    
+    <!-- Custom JavaScript -->
     <script>
-    function downloadNote(form){
-      const title = form.querySelector('[name="title"]').value || 'note';
-      const content = form.querySelector('[name="content"]').value || '';
-      const blob = new Blob([content], {type:'text/plain;charset=utf-8'});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = title.replace(/[^a-z0-9\-\_]+/gi,'_') + '.txt';
-      document.body.appendChild(a); a.click(); document.body.removeChild(a);
-      setTimeout(()=>URL.revokeObjectURL(url), 1000);
-      return false;
-    }
-    </script>
-  <?php elseif ($tab === 'notices'): ?>
-    <div class="card">
-      <h3 class="section-title">Notices</h3>
-      <div class="list">
-        <?php foreach ($notices as $no): ?>
-        <div class="list-item">
-          <div>
-            <div style="font-weight:700"><?php echo sanitize($no['title']); ?></div>
-            <div style="color:var(--muted)"><?php echo nl2br(sanitize($no['content'])); ?></div>
-            <div class="pill">By <?php echo sanitize($no['author']); ?> · <?php echo sanitize(date('d M Y h:i A', strtotime($no['created_at']))); ?></div>
-          </div>
-        </div>
-        <?php endforeach; ?>
-      </div>
-    </div>
-  <?php elseif ($tab === 'quotes'): ?>
-    <div class="card">
-      <h3 class="section-title">Motivational Quotes</h3>
-      <div class="list">
-        <?php foreach ($quotes as $q): ?>
-        <div class="list-item">
-          <div><?php echo nl2br(sanitize($q['content'])); ?></div>
-          <div class="pill">By <?php echo sanitize($q['author']); ?> · <?php echo sanitize(date('d M Y h:i A', strtotime($q['created_at']))); ?></div>
-        </div>
-        <?php endforeach; ?>
-      </div>
-    </div>
-  <?php elseif ($tab === 'work'): ?>
-    <div class="card">
-      <h3 class="section-title">Work Tracker</h3>
-      <form method="post" class="row">
-        <input type="hidden" name="csrf_token" value="<?php echo csrf_token(); ?>">
-        <div class="col"><input class="input" name="content" placeholder="Add a task..." required></div>
-        <div class="col" style="flex:0 0 auto"><button class="btn-accent" name="add_task">Add</button></div>
-      </form>
-      <div class="list" style="margin-top:10px">
-        <?php foreach ($tasks as $t): ?>
-        <div class="list-item">
-          <div>
-            <div style="<?php echo $t['is_done']? 'text-decoration:line-through;color:var(--muted)':''; ?>"><?php echo sanitize($t['content']); ?></div>
-            <div class="pill">Created <?php echo sanitize(date('d M Y h:i A', strtotime($t['created_at']))); ?></div>
-          </div>
-          <div class="row" style="flex:0 0 auto">
-            <form method="post" style="display:inline">
-              <input type="hidden" name="csrf_token" value="<?php echo csrf_token(); ?>">
-              <input type="hidden" name="id" value="<?php echo (int)$t['id']; ?>">
-              <button class="btn-primary" name="toggle_task"><?php echo $t['is_done']? 'Undo':'Done'; ?></button>
-            </form>
-            <form method="post" style="display:inline" onsubmit="return confirm('Delete this task?')">
-              <input type="hidden" name="csrf_token" value="<?php echo csrf_token(); ?>">
-              <input type="hidden" name="id" value="<?php echo (int)$t['id']; ?>">
-              <button class="btn-danger" name="delete_task">Delete</button>
-            </form>
-          </div>
-        </div>
-        <?php endforeach; ?>
-      </div>
-    </div>
-  <?php elseif ($tab === 'timer'): ?>
-    <div class="card">
-      <h3 class="section-title">Stopwatch</h3>
-      <div style="display:flex;gap:12px;align-items:center">
-        <div id="timerDisplay" style="font-size:36px;font-weight:800">00:00:00</div>
-        <button class="btn-accent" onclick="startTimer()">Start</button>
-        <button class="btn-primary" onclick="stopTimer()">Stop</button>
-        <button class="btn-danger" onclick="resetTimer()">Reset</button>
-      </div>
-      <div style="margin-top:10px;color:var(--muted)">Use the stopwatch to focus your study sessions.</div>
-    </div>
-    <script>
-    let timerInterval = null; let elapsed = 0;
-    function formatTime(ms){
-      const total = Math.floor(ms/1000); const h=Math.floor(total/3600); const m=Math.floor((total%3600)/60); const s=total%60;
-      return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');
-    }
-    function tick(){
-      elapsed += 1000; document.getElementById('timerDisplay').textContent = formatTime(elapsed);
-    }
-    function startTimer(){ if (timerInterval) return; timerInterval = setInterval(tick, 1000); }
-    function stopTimer(){ if (!timerInterval) return; clearInterval(timerInterval); timerInterval = null; }
-    function resetTimer(){ stopTimer(); elapsed = 0; document.getElementById('timerDisplay').textContent = '00:00:00'; }
-    </script>
-  <?php else: ?>
-    <div class="grid">
-      <div class="card" style="grid-column: span 6">
-        <h3 class="section-title">Next 3 Events</h3>
-        <div class="list">
-        <?php foreach (array_slice($exams,0,3) as $e): ?>
-          <div class="list-item">
-            <div><strong><?php echo sanitize($e['subject']); ?></strong><div style="color:var(--muted)"><?php echo sanitize($e['topic']); ?></div></div>
-            <div><?php echo sanitize(date('d M Y, h:i A', strtotime($e['exam_time']))); ?></div>
-          </div>
-        <?php endforeach; ?>
-        </div>
-      </div>
-      <div class="card" style="grid-column: span 6">
-        <h3 class="section-title">Recent Notices</h3>
-        <div class="list">
-        <?php foreach (array_slice($notices,0,3) as $no): ?>
-          <div class="list-item">
-            <div><strong><?php echo sanitize($no['title']); ?></strong><div style="color:var(--muted);max-width:600px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><?php echo sanitize($no['content']); ?></div></div>
-            <div class="pill"><?php echo sanitize(date('d M', strtotime($no['created_at']))); ?></div>
-          </div>
-        <?php endforeach; ?>
-        </div>
-      </div>
-      <div class="card" style="grid-column: span 12">
-        <h3 class="section-title">Latest Quotes</h3>
-        <div class="list">
-        <?php foreach (array_slice($quotes,0,5) as $q): ?>
-          <div class="list-item">
-            <div><?php echo nl2br(sanitize($q['content'])); ?></div>
-            <div class="pill">By <?php echo sanitize($q['author']); ?></div>
-          </div>
-        <?php endforeach; ?>
-        </div>
-      </div>
-    </div>
-  <?php endif; ?>
-</div>
-<?php render_footer(); ?>
+        // Study Timer functionality
+        let timerInterval;
+        let timeLeft = 25 * 60; // 25 minutes in seconds
+        let isRunning = false;
 
+        function updateTimerDisplay() {
+            const minutes = Math.floor(timeLeft / 60);
+            const seconds = timeLeft % 60;
+            document.getElementById('timerDisplay').textContent = 
+                `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+        }
 
+        function startTimer() {
+            if (!isRunning) {
+                isRunning = true;
+                timerInterval = setInterval(() => {
+                    timeLeft--;
+                    updateTimerDisplay();
+                    if (timeLeft <= 0) {
+                        clearInterval(timerInterval);
+                        isRunning = false;
+                        alert('Study session completed! Time for a break!');
+                        timeLeft = 25 * 60; // Reset to 25 minutes
+                        updateTimerDisplay();
+                    }
+                }, 1000);
+            }
+        }
+
+        function pauseTimer() {
+            if (isRunning) {
+                clearInterval(timerInterval);
+                isRunning = false;
+            }
+        }
+
+        function resetTimer() {
+            clearInterval(timerInterval);
+            isRunning = false;
+            timeLeft = 25 * 60;
+            updateTimerDisplay();
+        }
+
+        // Dark/Light mode toggle
+        function toggleTheme() {
+            const body = document.body;
+            const currentTheme = localStorage.getItem('theme') || 'light';
+            const newTheme = currentTheme === 'light' ? 'dark' : 'light';
+            
+            body.setAttribute('data-theme', newTheme);
+            localStorage.setItem('theme', newTheme);
+            
+            // Update toggle button text
+            const toggleBtn = document.getElementById('themeToggle');
+            if (toggleBtn) {
+                toggleBtn.textContent = newTheme === 'light' ? '🌙' : '☀️';
+            }
+        }
+
+        // Initialize theme on page load
+        document.addEventListener('DOMContentLoaded', function() {
+            const savedTheme = localStorage.getItem('theme') || 'light';
+            document.body.setAttribute('data-theme', savedTheme);
+            
+            const toggleBtn = document.getElementById('themeToggle');
+            if (toggleBtn) {
+                toggleBtn.textContent = savedTheme === 'light' ? '🌙' : '☀️';
+            }
+            
+            // Initialize timer display
+            updateTimerDisplay();
+        });
+    </script>
+</body>
+</html>
